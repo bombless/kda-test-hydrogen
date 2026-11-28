@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 node_modules/
 results/*.pt
+data/gutenberg_raw/
+data/pretrain_corpus.txt
+data/pretrain_tokens.pt

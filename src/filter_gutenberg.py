@@ -1,9 +1,11 @@
 """Download/load Project Gutenberg texts, strip OOV chars/words, and score Perplexity with KDA NTP."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -141,26 +143,46 @@ def check_leakage(cleaned_text: str, test_shingles: set[str], shingle_len: int =
     return hits / max(1, checks)
 
 
+def _gutenberg_mirror_path(book_id: int) -> str:
+    s = str(book_id)
+    prefix = "/".join(s[:-1]) if len(s) > 1 else "0"
+    return f"{prefix}/{book_id}"
+
+
 def download_gutenberg(book_id: int, cache_dir: Path) -> Path | None:
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_path = cache_dir / f"pg{book_id}.txt"
     if out_path.exists() and out_path.stat().st_size > 1000:
         return out_path
 
+    mirror_sub = _gutenberg_mirror_path(book_id)
     urls = [
+        f"https://mirrors.xmission.com/gutenberg/{mirror_sub}/{book_id}-0.txt",
+        f"https://mirrors.xmission.com/gutenberg/{mirror_sub}/{book_id}.txt",
+        f"https://mirror.csclub.uwaterloo.ca/gutenberg/{mirror_sub}/{book_id}-0.txt",
+        f"https://mirror.csclub.uwaterloo.ca/gutenberg/{mirror_sub}/{book_id}.txt",
+        f"https://gutenberg.pglaf.org/cache/epub/{book_id}/pg{book_id}.txt",
         f"https://www.gutenberg.org/cache/epub/{book_id}/pg{book_id}.txt",
         f"https://www.gutenberg.org/files/{book_id}/{book_id}-0.txt",
         f"https://www.gutenberg.org/files/{book_id}/{book_id}.txt",
     ]
+    ssl_ctx = None
+    try:
+        import certifi
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+
     headers = {"User-Agent": "kda-test-h-corpus-filter/1.0"}
     for url in urls:
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=8, context=ssl_ctx) as resp:
                 data = resp.read()
-                out_path.write_bytes(data)
-                return out_path
-        except (urllib.error.URLError, TimeoutError):
+                if len(data) > 1000:
+                    out_path.write_bytes(data)
+                    return out_path
+        except (urllib.error.URLError, TimeoutError, OSError):
             continue
     return None
 
@@ -221,6 +243,8 @@ def score_perplexity(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Filter Project Gutenberg texts using KDA NTP Perplexity.")
     parser.add_argument("--ids", type=int, nargs="*", default=None, help="Gutenberg book IDs to fetch & score")
+    parser.add_argument("--ids-file", type=str, default="", help="Optional file containing Gutenberg book IDs (one per line)")
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent download workers")
     parser.add_argument("--local-dir", type=str, default="", help="Optional directory of local .txt files to score")
     parser.add_argument("--cache-dir", type=str, default=str(DEFAULT_CACHE_DIR), help="Download cache directory")
     parser.add_argument("--tokenizer", type=str, default=str(DEFAULT_TOKENIZER), help="Tokenizer JSON path")
@@ -234,6 +258,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-ppl", type=float, default=100.0, help="Max PPL threshold for corpus export")
     parser.add_argument("--min-punct", type=float, default=0.06, help="Min punctuation rate for corpus export")
     parser.add_argument("--max-punct", type=float, default=0.18, help="Max punctuation rate for corpus export")
+    parser.add_argument("--max-oov", type=float, default=0.05, help="Max OOV char ratio for corpus export")
     return parser.parse_args()
 
 
@@ -267,16 +292,30 @@ def main() -> None:
         for p in sorted(Path(args.local_dir).glob("*.txt")):
             sources.append((p.stem, p.name, p))
     else:
-        book_ids = args.ids if args.ids is not None else DEFAULT_GUTENBERG_IDS
+        if args.ids_file:
+            raw_ids = Path(args.ids_file).read_text(encoding="utf-8").split()
+            book_ids = [int(x) for x in raw_ids if x.strip().isdigit()]
+        elif args.ids is not None:
+            book_ids = args.ids
+        else:
+            book_ids = DEFAULT_GUTENBERG_IDS
         cache_dir = Path(args.cache_dir)
+        results_map: dict[int, Path | None] = {}
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            fut_to_bid = {pool.submit(download_gutenberg, bid, cache_dir): bid for bid in book_ids}
+            for fut in as_completed(fut_to_bid):
+                bid = fut_to_bid[fut]
+                try:
+                    results_map[bid] = fut.result()
+                except Exception:
+                    results_map[bid] = None
         for bid in book_ids:
-            print(f"[Download] Fetching Gutenberg ID {bid}...", end=" ", flush=True)
-            path = download_gutenberg(bid, cache_dir)
+            path = results_map.get(bid)
             if path is None:
-                print("FAILED")
+                print(f"[Download] Gutenberg ID {bid}... FAILED")
                 continue
-            print(f"OK ({path.stat().st_size / 1024:.0f} KB)")
             sources.append((f"pg{bid}", f"pg{bid}.txt", path))
+        print(f"[Download] Ready: {len(sources)}/{len(book_ids)} books cached in {cache_dir}")
 
     records = []
     cleaned_texts: dict[str, str] = {}
@@ -346,6 +385,8 @@ def main() -> None:
         target_bytes = int(args.target_mb * 1024 * 1024)
         for r in records:
             if r["test_leak_ratio"] > 0.0:
+                continue
+            if r["oov_char_ratio"] > args.max_oov:
                 continue
             if not (args.min_ppl <= r["perplexity"] <= args.max_ppl):
                 continue
