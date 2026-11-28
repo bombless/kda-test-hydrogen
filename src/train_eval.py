@@ -1,5 +1,6 @@
 """Train and evaluate 1-Layer Kimi Linear (KDA) on TinyShakespeare next-token punctuation prediction."""
 
+import argparse
 import json
 import math
 import time
@@ -10,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from kda_model import KimiLinearSingleKDA
+from kda_model import KimiLinearKDA
 from tokenizer import PUNCT_SET, PunctIsolatedBPETokenizer
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -83,10 +84,32 @@ def compute_roc_auc(y_true: torch.Tensor, y_score: torch.Tensor) -> float:
     return float(auc)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train and evaluate Kimi Linear (KDA) variants.")
+    parser.add_argument("--layers", type=int, default=1, help="Number of KDA+MLP blocks")
+    parser.add_argument("--d-model", type=int, default=64, help="Latent space dimension (d_model)")
+    parser.add_argument("--num-heads", type=int, default=4, help="Number of attention heads")
+    parser.add_argument("--mlp-hidden", type=int, default=192, help="SwiGLU MLP hidden dimension")
+    parser.add_argument("--epochs", type=int, default=6, help="Training epochs")
+    parser.add_argument("--name", type=str, default="", help="Display name for this architecture")
+    parser.add_argument("--output", type=str, default=str(METRICS_PATH), help="Output metrics JSON path")
+    parser.add_argument("--model-out", type=str, default=str(MODEL_PATH), help="Output model checkpoint path")
+    parser.add_argument("--threads", type=int, default=0, help="Optional torch.set_num_threads value")
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
+    if args.threads > 0:
+        torch.set_num_threads(args.threads)
+
     torch.manual_seed(42)
     t_start = time.time()
     (ROOT_DIR / "results").mkdir(parents=True, exist_ok=True)
+    metrics_path = Path(args.output)
+    model_path = Path(args.model_out)
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    model_path.parent.mkdir(parents=True, exist_ok=True)
 
     # 1. Load dataset & train/load 512-token punctuation-isolated BPE tokenizer
     text = ensure_dataset()
@@ -119,12 +142,15 @@ def main() -> None:
         f"Test seqs={len(x_test):,} | Punctuation rate={pos_rate:.2%}"
     )
 
-    # 2. Initialize 1-Layer Kimi Linear (KDA) model
-    d_model = 64
-    num_heads = 4
-    mlp_hidden = 192
-    model = KimiLinearSingleKDA(
+    # 2. Initialize Kimi Linear (KDA) model
+    num_layers = args.layers
+    d_model = args.d_model
+    num_heads = args.num_heads
+    mlp_hidden = args.mlp_hidden
+    arch_name = args.name or f"Kimi Linear ({num_layers}-Layer KDA, d={d_model})"
+    model = KimiLinearKDA(
         vocab_size=len(tokenizer.token_to_id),
+        num_layers=num_layers,
         d_model=d_model,
         num_heads=num_heads,
         mlp_hidden=mlp_hidden,
@@ -132,12 +158,12 @@ def main() -> None:
     )
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"[Model] 1-Layer Kimi Linear (KDA) | d_model={d_model}, heads={num_heads}, "
+        f"[Model] {arch_name} | layers={num_layers}, d_model={d_model}, heads={num_heads}, "
         f"head_dim={d_model // num_heads}, mlp_hidden={mlp_hidden} | Params={n_params:,}"
     )
 
     # 3. Train
-    epochs = 6
+    epochs = args.epochs
     optimizer = torch.optim.AdamW(model.parameters(), lr=6e-3, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=epochs * len(train_loader)
@@ -174,7 +200,7 @@ def main() -> None:
             f"Train Acc: {acc:.2%} | Time: {elapsed:.1f}s"
         )
 
-    torch.save(model.state_dict(), MODEL_PATH)
+    torch.save(model.state_dict(), model_path)
 
     # 4. Evaluate on test set & compute per-punctuation performance
     model.eval()
@@ -251,8 +277,8 @@ def main() -> None:
     total_time = round(time.time() - t_start, 2)
     results = {
         "architecture": {
-            "name": "Kimi Linear (1-Layer KDA)",
-            "layers": 1,
+            "name": arch_name,
+            "layers": num_layers,
             "vocab_size": len(tokenizer.token_to_id),
             "d_model": d_model,
             "num_heads": num_heads,
@@ -286,11 +312,11 @@ def main() -> None:
         "per_punctuation": per_punct,
     }
 
-    METRICS_PATH.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    metrics_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Print clear summary table to console
     print("\n" + "=" * 72)
-    print("  1-Layer Kimi Linear (KDA) — Test Results (TinyShakespeare)")
+    print(f"  {arch_name} — Test Results (TinyShakespeare)")
     print("=" * 72)
     print(
         f"  Accuracy : {accuracy:.2%} | Precision: {precision:.2%} | "

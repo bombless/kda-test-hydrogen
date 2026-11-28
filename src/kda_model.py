@@ -143,7 +143,74 @@ class SwiGLUMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
-class KimiLinearSingleKDA(nn.Module):
+class KimiLinearBlock(nn.Module):
+    """Single Kimi Linear block: RMSNorm + KDA + residual, followed by RMSNorm + SwiGLU MLP + residual."""
+
+    def __init__(
+        self,
+        d_model: int = 64,
+        num_heads: int = 4,
+        mlp_hidden: int = 192,
+        conv_kernel: int = 4,
+    ):
+        super().__init__()
+        self.attn_norm = RMSNorm(d_model)
+        self.kda = KimiDeltaAttention(
+            d_model=d_model, num_heads=num_heads, conv_kernel=conv_kernel
+        )
+        self.mlp_norm = RMSNorm(d_model)
+        self.mlp = SwiGLUMLP(d_model=d_model, hidden_dim=mlp_hidden)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.kda(self.attn_norm(x))
+        x = x + self.mlp(self.mlp_norm(x))
+        return x
+
+
+class KimiLinearKDA(nn.Module):
+    """Multi-layer Kimi Linear architecture (N KDA blocks + SwiGLU MLP) for binary classification."""
+
+    def __init__(
+        self,
+        vocab_size: int = 512,
+        num_layers: int = 1,
+        d_model: int = 64,
+        num_heads: int = 4,
+        mlp_hidden: int = 192,
+        conv_kernel: int = 4,
+    ):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.num_layers = num_layers
+        self.d_model = d_model
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        self.mlp_hidden = mlp_hidden
+
+        self.embed = nn.Embedding(vocab_size, d_model)
+        self.layers = nn.ModuleList(
+            [
+                KimiLinearBlock(
+                    d_model=d_model,
+                    num_heads=num_heads,
+                    mlp_hidden=mlp_hidden,
+                    conv_kernel=conv_kernel,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.final_norm = RMSNorm(d_model)
+        self.classifier = nn.Linear(d_model, 1)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed(input_ids)
+        for layer in self.layers:
+            x = layer(x)
+        x = self.final_norm(x)
+        return self.classifier(x).squeeze(-1)  # (B, T)
+
+
+class KimiLinearSingleKDA(KimiLinearKDA):
     """1-Layer Kimi Linear architecture (1 KDA block + SwiGLU MLP) for binary classification."""
 
     def __init__(
@@ -154,26 +221,11 @@ class KimiLinearSingleKDA(nn.Module):
         mlp_hidden: int = 192,
         conv_kernel: int = 4,
     ):
-        super().__init__()
-        self.vocab_size = vocab_size
-        self.d_model = d_model
-        self.num_heads = num_heads
-        self.head_dim = d_model // num_heads
-        self.mlp_hidden = mlp_hidden
-
-        self.embed = nn.Embedding(vocab_size, d_model)
-        self.attn_norm = RMSNorm(d_model)
-        self.kda = KimiDeltaAttention(
-            d_model=d_model, num_heads=num_heads, conv_kernel=conv_kernel
+        super().__init__(
+            vocab_size=vocab_size,
+            num_layers=1,
+            d_model=d_model,
+            num_heads=num_heads,
+            mlp_hidden=mlp_hidden,
+            conv_kernel=conv_kernel,
         )
-        self.mlp_norm = RMSNorm(d_model)
-        self.mlp = SwiGLUMLP(d_model=d_model, hidden_dim=mlp_hidden)
-        self.final_norm = RMSNorm(d_model)
-        self.classifier = nn.Linear(d_model, 1)
-
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = self.embed(input_ids)
-        x = x + self.kda(self.attn_norm(x))
-        x = x + self.mlp(self.mlp_norm(x))
-        x = self.final_norm(x)
-        return self.classifier(x).squeeze(-1)  # (B, T)

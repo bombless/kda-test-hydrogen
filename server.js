@@ -6,6 +6,11 @@ const { spawn } = require("child_process");
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || "0.0.0.0";
 const METRICS_PATH = path.join(__dirname, "results", "metrics.json");
+const ABLATION_FILES = [
+  path.join(__dirname, "results", "metrics.json"),
+  path.join(__dirname, "results", "metrics_2layer.json"),
+  path.join(__dirname, "results", "metrics_d128.json"),
+];
 
 function runTrainingPipeline() {
   return new Promise((resolve, reject) => {
@@ -38,8 +43,51 @@ function fmtPct(val) {
   return val === null || val === undefined ? "N/A" : `${(val * 100).toFixed(2)}%`;
 }
 
-function renderDashboard(metrics) {
+function renderDashboard(metrics, ablationList = []) {
   const { architecture: arch, dataset, overall, per_punctuation: perPunct } = metrics;
+
+  const ablationHtml =
+    ablationList.length > 1
+      ? `
+    <div class="panel">
+      <h2>消融实验对比 (层数加深 vs 潜在空间维度翻倍)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>方案</th>
+            <th class="num">层数</th>
+            <th class="num">d_model</th>
+            <th class="num">参数量</th>
+            <th class="num">Accuracy</th>
+            <th class="num">Precision</th>
+            <th class="num">Recall</th>
+            <th class="num">F1 Score</th>
+            <th class="num">ROC-AUC</th>
+            <th class="num">Test Loss</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${ablationList
+            .map(
+              (m) => `
+          <tr>
+            <td><strong>${escapeHtml(m.architecture.name)}</strong></td>
+            <td class="num">${m.architecture.layers}</td>
+            <td class="num">${m.architecture.d_model}</td>
+            <td class="num">${m.architecture.params.toLocaleString()}</td>
+            <td class="num">${fmtPct(m.overall.accuracy)}</td>
+            <td class="num">${fmtPct(m.overall.precision)}</td>
+            <td class="num">${fmtPct(m.overall.recall)}</td>
+            <td class="num"><strong>${fmtPct(m.overall.f1)}</strong></td>
+            <td class="num">${m.overall.roc_auc.toFixed(4)}</td>
+            <td class="num">${m.overall.test_loss.toFixed(4)}</td>
+          </tr>`
+            )
+            .join("\n")}
+        </tbody>
+      </table>
+    </div>`
+      : "";
 
   const rowsHtml = perPunct
     .map((p) => {
@@ -131,6 +179,7 @@ function renderDashboard(metrics) {
       </div>
     </div>
 
+    ${ablationHtml}
     <div class="panel">
       <h2>各个标点符号的预测性能</h2>
       <table>
@@ -160,16 +209,19 @@ function renderDashboard(metrics) {
 async function start() {
   await runTrainingPipeline();
   const metrics = JSON.parse(fs.readFileSync(METRICS_PATH, "utf-8"));
+  const ablationList = ABLATION_FILES.filter((f) => fs.existsSync(f)).map((f) =>
+    JSON.parse(fs.readFileSync(f, "utf-8"))
+  );
 
   const server = http.createServer((req, res) => {
     if (req.url === "/api/metrics") {
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(metrics, null, 2));
+      res.end(JSON.stringify({ baseline: metrics, ablation: ablationList }, null, 2));
       return;
     }
 
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    res.end(renderDashboard(metrics));
+    res.end(renderDashboard(metrics, ablationList));
   });
 
   server.listen(PORT, HOST, () => {
