@@ -47,8 +47,12 @@ class PunctIsolatedBPETokenizer:
         for ch in chunks:
             if len(ch) > 1 and ch not in PUNCT_SET and "\n" not in ch:
                 raw_counts[tuple(ch)] += 1
-        # Keep top 4000 most frequent word types for fast BPE training
-        word_freqs: Counter[tuple[str, ...]] = Counter(dict(raw_counts.most_common(4000)))
+        # Keep top 4000 most frequent word types for fast BPE training when vocab_size <= 4096;
+        # use all word types for larger vocabularies so merges are not prematurely exhausted.
+        if self.vocab_size <= 4096:
+            word_freqs: Counter[tuple[str, ...]] = Counter(dict(raw_counts.most_common(4000)))
+        else:
+            word_freqs = raw_counts
 
         # Iteratively merge the most frequent adjacent pair until vocab_size is reached
         while len(self.token_to_id) < self.vocab_size:

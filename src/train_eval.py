@@ -90,8 +90,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--d-model", type=int, default=64, help="Latent space dimension (d_model)")
     parser.add_argument("--num-heads", type=int, default=4, help="Number of attention heads")
     parser.add_argument("--mlp-hidden", type=int, default=192, help="SwiGLU MLP hidden dimension")
+    parser.add_argument("--vocab-size", type=int, default=512, help="BPE vocabulary size")
     parser.add_argument("--epochs", type=int, default=6, help="Training epochs")
     parser.add_argument("--name", type=str, default="", help="Display name for this architecture")
+    parser.add_argument("--tokenizer-out", type=str, default="", help="Output tokenizer JSON path")
     parser.add_argument("--output", type=str, default=str(METRICS_PATH), help="Output metrics JSON path")
     parser.add_argument("--model-out", type=str, default=str(MODEL_PATH), help="Output model checkpoint path")
     parser.add_argument("--threads", type=int, default=0, help="Optional torch.set_num_threads value")
@@ -111,11 +113,17 @@ def main() -> None:
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     model_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load dataset & train/load 512-token punctuation-isolated BPE tokenizer
+    # 1. Load dataset & train/save punctuation-isolated BPE tokenizer
     text = ensure_dataset()
-    tokenizer = PunctIsolatedBPETokenizer(vocab_size=512)
+    tokenizer_path = (
+        Path(args.tokenizer_out)
+        if args.tokenizer_out
+        else ROOT_DIR / "results" / f"tokenizer_{args.vocab_size}.json"
+    )
+    tokenizer_path.parent.mkdir(parents=True, exist_ok=True)
+    tokenizer = PunctIsolatedBPETokenizer(vocab_size=args.vocab_size)
     tokenizer.train(text)
-    tokenizer.save(TOKENIZER_PATH)
+    tokenizer.save(tokenizer_path)
 
     print(
         f"[Tokenizer] Vocab size = {len(tokenizer.token_to_id)} "
