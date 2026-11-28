@@ -1,0 +1,18 @@
+{
+  "name": "kda-tinyshakespeare-punct",
+  "version": "1.0.0",
+  "description": "1-Layer Kimi Linear (KDA) binary classifier predicting next-token punctuation on TinyShakespeare with 512-token vocab and TCP performance dashboard",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "train": "python src/train_eval.py"
+  },
+  "keywords": [
+    "kimi-linear",
+    "kda",
+    "tinyshakespeare",
+    "linear-attention",
+    "pytorch"
+  ],
+  "license": "MIT"
+}
