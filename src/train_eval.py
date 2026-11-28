@@ -92,6 +92,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mlp-hidden", type=int, default=192, help="SwiGLU MLP hidden dimension")
     parser.add_argument("--vocab-size", type=int, default=512, help="BPE vocabulary size")
     parser.add_argument("--epochs", type=int, default=6, help="Training epochs")
+    parser.add_argument(
+        "--task",
+        type=str,
+        default="binary",
+        choices=["binary", "next_token"],
+        help="Training objective: binary (BCE) or next_token (CrossEntropy LM)",
+    )
     parser.add_argument("--name", type=str, default="", help="Display name for this architecture")
     parser.add_argument("--tokenizer-out", type=str, default="", help="Output tokenizer JSON path")
     parser.add_argument("--output", type=str, default=str(METRICS_PATH), help="Output metrics JSON path")
@@ -136,10 +143,12 @@ def main() -> None:
     test_ids = token_ids[split_idx:]
 
     seq_len = 48
-    x_train, y_train, _ = build_sequences(train_ids, tokenizer.punct_ids, seq_len)
+    x_train, y_train, next_train = build_sequences(train_ids, tokenizer.punct_ids, seq_len)
     x_test, y_test, next_test = build_sequences(test_ids, tokenizer.punct_ids, seq_len)
 
-    train_loader = DataLoader(TensorDataset(x_train, y_train), batch_size=256, shuffle=True)
+    train_loader = DataLoader(
+        TensorDataset(x_train, y_train, next_train), batch_size=256, shuffle=True
+    )
     test_loader = DataLoader(
         TensorDataset(x_test, y_test, next_test), batch_size=256, shuffle=False
     )
@@ -155,14 +164,21 @@ def main() -> None:
     d_model = args.d_model
     num_heads = args.num_heads
     mlp_hidden = args.mlp_hidden
-    arch_name = args.name or f"Kimi Linear ({num_layers}-Layer KDA, d={d_model})"
+    vocab_size = len(tokenizer.token_to_id)
+    output_dim = vocab_size if args.task == "next_token" else 1
+    punct_id_list = sorted(tokenizer.punct_ids)
+    punct_id_tensor = torch.tensor(punct_id_list, dtype=torch.long)
+
+    default_suffix = " Next-Token LM" if args.task == "next_token" else ""
+    arch_name = args.name or f"Kimi Linear ({num_layers}-Layer KDA, d={d_model}{default_suffix})"
     model = KimiLinearKDA(
-        vocab_size=len(tokenizer.token_to_id),
+        vocab_size=vocab_size,
         num_layers=num_layers,
         d_model=d_model,
         num_heads=num_heads,
         mlp_hidden=mlp_hidden,
         conv_kernel=4,
+        output_dim=output_dim,
     )
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -182,31 +198,51 @@ def main() -> None:
         model.train()
         ep_loss = 0.0
         ep_correct = 0
+        ep_lm_correct = 0
         ep_total = 0
         t_ep = time.time()
 
-        for bx, by in train_loader:
+        for bx, by, bnext in train_loader:
             optimizer.zero_grad()
             logits = model(bx)
-            loss = F.binary_cross_entropy_with_logits(logits, by)
+            if args.task == "next_token":
+                loss = F.cross_entropy(logits.reshape(-1, vocab_size), bnext.reshape(-1))
+            else:
+                loss = F.binary_cross_entropy_with_logits(logits, by)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
 
             ep_loss += loss.item() * by.numel()
-            preds = (logits > 0.0).float()
+            if args.task == "next_token":
+                with torch.no_grad():
+                    probs = F.softmax(logits, dim=-1)
+                    p_punct = probs.index_select(-1, punct_id_tensor).sum(dim=-1)
+                    preds = (p_punct >= 0.5).float()
+                    ep_lm_correct += int((logits.argmax(dim=-1) == bnext).sum().item())
+            else:
+                preds = (logits > 0.0).float()
             ep_correct += int((preds == by).sum().item())
             ep_total += by.numel()
 
         avg_loss = ep_loss / ep_total
         acc = ep_correct / ep_total
         elapsed = time.time() - t_ep
-        train_history.append({"epoch": epoch, "loss": round(avg_loss, 4), "accuracy": round(acc, 4)})
-        print(
-            f"  Epoch {epoch}/{epochs} | Loss: {avg_loss:.4f} | "
-            f"Train Acc: {acc:.2%} | Time: {elapsed:.1f}s"
-        )
+        hist_entry = {"epoch": epoch, "loss": round(avg_loss, 4), "accuracy": round(acc, 4)}
+        if args.task == "next_token":
+            lm_acc = ep_lm_correct / ep_total
+            hist_entry["lm_accuracy"] = round(lm_acc, 4)
+            print(
+                f"  Epoch {epoch}/{epochs} | CE Loss: {avg_loss:.4f} | "
+                f"LM Acc: {lm_acc:.2%} | Punct Acc: {acc:.2%} | Time: {elapsed:.1f}s"
+            )
+        else:
+            print(
+                f"  Epoch {epoch}/{epochs} | Loss: {avg_loss:.4f} | "
+                f"Train Acc: {acc:.2%} | Time: {elapsed:.1f}s"
+            )
+        train_history.append(hist_entry)
 
     torch.save(model.state_dict(), model_path)
 
@@ -216,7 +252,10 @@ def main() -> None:
     with torch.no_grad():
         for bx, by, bnext in test_loader:
             logits = model(bx)
-            all_logits.append(logits.reshape(-1))
+            if args.task == "next_token":
+                all_logits.append(logits.reshape(-1, vocab_size))
+            else:
+                all_logits.append(logits.reshape(-1))
             all_labels.append(by.reshape(-1))
             all_next_toks.append(bnext.reshape(-1))
 
@@ -224,10 +263,25 @@ def main() -> None:
     labels_flat = torch.cat(all_labels)
     next_toks_flat = torch.cat(all_next_toks)
 
-    probs_flat = torch.sigmoid(logits_flat)
-    preds_flat = (probs_flat >= 0.5).float()
-
-    test_loss = float(F.binary_cross_entropy_with_logits(logits_flat, labels_flat).item())
+    extra_eval = {}
+    if args.task == "next_token":
+        test_ce_loss = float(F.cross_entropy(logits_flat, next_toks_flat).item())
+        lm_acc = float((logits_flat.argmax(dim=-1) == next_toks_flat).float().mean().item())
+        probs_vocab = F.softmax(logits_flat, dim=-1)
+        probs_flat = probs_vocab.index_select(-1, punct_id_tensor).sum(dim=-1)
+        preds_flat = (probs_flat >= 0.5).float()
+        test_loss = float(
+            F.binary_cross_entropy(probs_flat.clamp(1e-7, 1.0 - 1e-7), labels_flat).item()
+        )
+        extra_eval = {
+            "test_ce_loss": round(test_ce_loss, 4),
+            "test_perplexity": round(math.exp(test_ce_loss), 4),
+            "test_lm_accuracy": round(lm_acc, 4),
+        }
+    else:
+        probs_flat = torch.sigmoid(logits_flat)
+        preds_flat = (probs_flat >= 0.5).float()
+        test_loss = float(F.binary_cross_entropy_with_logits(logits_flat, labels_flat).item())
     tp = int(((preds_flat == 1) & (labels_flat == 1)).sum().item())
     fp = int(((preds_flat == 1) & (labels_flat == 0)).sum().item())
     tn = int(((preds_flat == 0) & (labels_flat == 0)).sum().item())
@@ -304,6 +358,7 @@ def main() -> None:
             "test_punct_rate": round(float(labels_flat.mean().item()), 4),
         },
         "overall": {
+            "task": args.task,
             "test_loss": round(test_loss, 4),
             "accuracy": round(accuracy, 4),
             "precision": round(precision, 4),
@@ -315,6 +370,7 @@ def main() -> None:
             "tn": tn,
             "fn": fn,
             "train_time_sec": total_time,
+            **extra_eval,
         },
         "train_history": train_history,
         "per_punctuation": per_punct,
