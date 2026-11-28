@@ -1,0 +1,369 @@
+{
+  "architecture": {
+    "name": "Exp2a: 1L-d128-seq48 (Drop0.15+ES)",
+    "layers": 1,
+    "vocab_size": 512,
+    "d_model": 128,
+    "num_heads": 8,
+    "head_dim": 16,
+    "mlp_hidden": 384,
+    "seq_len": 48,
+    "dropout": 0.15,
+    "params": 314905
+  },
+  "training_config": {
+    "epochs_run": 7,
+    "best_epoch": 3,
+    "loss_type": "bce",
+    "pos_weight": 1.0,
+    "lr": 0.006,
+    "weight_decay": 0.05,
+    "early_stopping": 4,
+    "monitor": "val_loss",
+    "val_ratio": 0.1
+  },
+  "dataset": {
+    "name": "TinyShakespeare",
+    "total_tokens": 518390,
+    "train_tokens": 396567,
+    "val_tokens": 44064,
+    "test_tokens": 77759,
+    "test_samples": 77712,
+    "test_punct_rate": 0.1112
+  },
+  "overall": {
+    "task": "binary",
+    "test_loss": 0.2544,
+    "accuracy": 0.8965,
+    "precision": 0.5685,
+    "recall": 0.2882,
+    "f1": 0.3825,
+    "roc_auc": 0.8741,
+    "tp": 2490,
+    "fp": 1890,
+    "tn": 67181,
+    "fn": 6151,
+    "train_time_sec": 150.45
+  },
+  "optimal_threshold_eval": {
+    "val_optimal_threshold": 0.24,
+    "val_metrics": {
+      "threshold": 0.24,
+      "accuracy": 0.8795,
+      "precision": 0.4467,
+      "recall": 0.6114,
+      "f1": 0.5162,
+      "tp": 2830,
+      "fp": 3506,
+      "tn": 35881,
+      "fn": 1799
+    },
+    "test_metrics": {
+      "threshold": 0.24,
+      "accuracy": 0.8701,
+      "precision": 0.4344,
+      "recall": 0.5575,
+      "f1": 0.4883,
+      "tp": 4817,
+      "fp": 6271,
+      "tn": 62800,
+      "fn": 3824
+    }
+  },
+  "train_history": [
+    {
+      "epoch": 1,
+      "loss": 0.2833,
+      "accuracy": 0.8878,
+      "val_loss": 0.2594,
+      "val_auc": 0.8432,
+      "val_f1_05": 0.3397,
+      "val_best_thresh": 0.17,
+      "val_f1_opt": 0.4362
+    },
+    {
+      "epoch": 2,
+      "loss": 0.2207,
+      "accuracy": 0.9133,
+      "val_loss": 0.2466,
+      "val_auc": 0.8608,
+      "val_f1_05": 0.4131,
+      "val_best_thresh": 0.26,
+      "val_f1_opt": 0.4804
+    },
+    {
+      "epoch": 3,
+      "loss": 0.2055,
+      "accuracy": 0.9179,
+      "val_loss": 0.238,
+      "val_auc": 0.8741,
+      "val_f1_05": 0.4058,
+      "val_best_thresh": 0.24,
+      "val_f1_opt": 0.5162
+    },
+    {
+      "epoch": 4,
+      "loss": 0.1948,
+      "accuracy": 0.9219,
+      "val_loss": 0.2386,
+      "val_auc": 0.8772,
+      "val_f1_05": 0.4286,
+      "val_best_thresh": 0.25,
+      "val_f1_opt": 0.5234
+    },
+    {
+      "epoch": 5,
+      "loss": 0.1863,
+      "accuracy": 0.9242,
+      "val_loss": 0.2434,
+      "val_auc": 0.881,
+      "val_f1_05": 0.4565,
+      "val_best_thresh": 0.3,
+      "val_f1_opt": 0.5268
+    },
+    {
+      "epoch": 6,
+      "loss": 0.179,
+      "accuracy": 0.928,
+      "val_loss": 0.2476,
+      "val_auc": 0.8819,
+      "val_f1_05": 0.4873,
+      "val_best_thresh": 0.26,
+      "val_f1_opt": 0.5291
+    },
+    {
+      "epoch": 7,
+      "loss": 0.1726,
+      "accuracy": 0.9302,
+      "val_loss": 0.2486,
+      "val_auc": 0.8808,
+      "val_f1_05": 0.4901,
+      "val_best_thresh": 0.28,
+      "val_f1_opt": 0.5304
+    }
+  ],
+  "per_punctuation": [
+    {
+      "symbol": ",",
+      "name": "Comma",
+      "token_id": 6,
+      "count": 3070,
+      "tp": 1023,
+      "fn": 2047,
+      "recall": 0.3332,
+      "mean_prob": 0.3792,
+      "median_prob": 0.3208
+    },
+    {
+      "symbol": ":",
+      "name": "Colon",
+      "token_id": 10,
+      "count": 1770,
+      "tp": 525,
+      "fn": 1245,
+      "recall": 0.2966,
+      "mean_prob": 0.3517,
+      "median_prob": 0.2953
+    },
+    {
+      "symbol": ".",
+      "name": "Period",
+      "token_id": 8,
+      "count": 1307,
+      "tp": 405,
+      "fn": 902,
+      "recall": 0.3099,
+      "mean_prob": 0.3762,
+      "median_prob": 0.342
+    },
+    {
+      "symbol": "'",
+      "name": "Apostrophe",
+      "token_id": 5,
+      "count": 924,
+      "tp": 92,
+      "fn": 832,
+      "recall": 0.0996,
+      "mean_prob": 0.1896,
+      "median_prob": 0.1253
+    },
+    {
+      "symbol": ";",
+      "name": "Semicolon",
+      "token_id": 11,
+      "count": 544,
+      "tp": 168,
+      "fn": 376,
+      "recall": 0.3088,
+      "mean_prob": 0.3681,
+      "median_prob": 0.3291
+    },
+    {
+      "symbol": "?",
+      "name": "Question",
+      "token_id": 12,
+      "count": 426,
+      "tp": 119,
+      "fn": 307,
+      "recall": 0.2793,
+      "mean_prob": 0.3616,
+      "median_prob": 0.3077
+    },
+    {
+      "symbol": "!",
+      "name": "Exclamation",
+      "token_id": 2,
+      "count": 345,
+      "tp": 109,
+      "fn": 236,
+      "recall": 0.3159,
+      "mean_prob": 0.3912,
+      "median_prob": 0.3645
+    },
+    {
+      "symbol": "-",
+      "name": "Hyphen",
+      "token_id": 7,
+      "count": 255,
+      "tp": 49,
+      "fn": 206,
+      "recall": 0.1922,
+      "mean_prob": 0.2551,
+      "median_prob": 0.1196
+    },
+    {
+      "symbol": "$",
+      "name": "Dollar",
+      "token_id": 3,
+      "count": 0,
+      "tp": 0,
+      "fn": 0,
+      "recall": null,
+      "mean_prob": null,
+      "median_prob": null
+    },
+    {
+      "symbol": "&",
+      "name": "Ampersand",
+      "token_id": 4,
+      "count": 0,
+      "tp": 0,
+      "fn": 0,
+      "recall": null,
+      "mean_prob": null,
+      "median_prob": null
+    }
+  ],
+  "per_punctuation_opt_threshold": [
+    {
+      "symbol": ",",
+      "name": "Comma",
+      "token_id": 6,
+      "count": 3070,
+      "tp": 1843,
+      "fn": 1227,
+      "recall": 0.6003,
+      "mean_prob": 0.3792,
+      "median_prob": 0.3208
+    },
+    {
+      "symbol": ":",
+      "name": "Colon",
+      "token_id": 10,
+      "count": 1770,
+      "tp": 996,
+      "fn": 774,
+      "recall": 0.5627,
+      "mean_prob": 0.3517,
+      "median_prob": 0.2953
+    },
+    {
+      "symbol": ".",
+      "name": "Period",
+      "token_id": 8,
+      "count": 1307,
+      "tp": 828,
+      "fn": 479,
+      "recall": 0.6335,
+      "mean_prob": 0.3762,
+      "median_prob": 0.342
+    },
+    {
+      "symbol": "'",
+      "name": "Apostrophe",
+      "token_id": 5,
+      "count": 924,
+      "tp": 258,
+      "fn": 666,
+      "recall": 0.2792,
+      "mean_prob": 0.1896,
+      "median_prob": 0.1253
+    },
+    {
+      "symbol": ";",
+      "name": "Semicolon",
+      "token_id": 11,
+      "count": 544,
+      "tp": 329,
+      "fn": 215,
+      "recall": 0.6048,
+      "mean_prob": 0.3681,
+      "median_prob": 0.3291
+    },
+    {
+      "symbol": "?",
+      "name": "Question",
+      "token_id": 12,
+      "count": 426,
+      "tp": 252,
+      "fn": 174,
+      "recall": 0.5915,
+      "mean_prob": 0.3616,
+      "median_prob": 0.3077
+    },
+    {
+      "symbol": "!",
+      "name": "Exclamation",
+      "token_id": 2,
+      "count": 345,
+      "tp": 223,
+      "fn": 122,
+      "recall": 0.6464,
+      "mean_prob": 0.3912,
+      "median_prob": 0.3645
+    },
+    {
+      "symbol": "-",
+      "name": "Hyphen",
+      "token_id": 7,
+      "count": 255,
+      "tp": 88,
+      "fn": 167,
+      "recall": 0.3451,
+      "mean_prob": 0.2551,
+      "median_prob": 0.1196
+    },
+    {
+      "symbol": "$",
+      "name": "Dollar",
+      "token_id": 3,
+      "count": 0,
+      "tp": 0,
+      "fn": 0,
+      "recall": null,
+      "mean_prob": null,
+      "median_prob": null
+    },
+    {
+      "symbol": "&",
+      "name": "Ampersand",
+      "token_id": 4,
+      "count": 0,
+      "tp": 0,
+      "fn": 0,
+      "recall": null,
+      "mean_prob": null,
+      "median_prob": null
+    }
+  ]
+}

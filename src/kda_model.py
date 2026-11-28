@@ -152,18 +152,21 @@ class KimiLinearBlock(nn.Module):
         num_heads: int = 4,
         mlp_hidden: int = 192,
         conv_kernel: int = 4,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.attn_norm = RMSNorm(d_model)
         self.kda = KimiDeltaAttention(
             d_model=d_model, num_heads=num_heads, conv_kernel=conv_kernel
         )
+        self.attn_drop = nn.Dropout(dropout)
         self.mlp_norm = RMSNorm(d_model)
         self.mlp = SwiGLUMLP(d_model=d_model, hidden_dim=mlp_hidden)
+        self.mlp_drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.kda(self.attn_norm(x))
-        x = x + self.mlp(self.mlp_norm(x))
+        x = x + self.attn_drop(self.kda(self.attn_norm(x)))
+        x = x + self.mlp_drop(self.mlp(self.mlp_norm(x)))
         return x
 
 
@@ -179,6 +182,7 @@ class KimiLinearKDA(nn.Module):
         mlp_hidden: int = 192,
         conv_kernel: int = 4,
         output_dim: int = 1,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -188,8 +192,10 @@ class KimiLinearKDA(nn.Module):
         self.head_dim = d_model // num_heads
         self.mlp_hidden = mlp_hidden
         self.output_dim = output_dim
+        self.dropout = dropout
 
         self.embed = nn.Embedding(vocab_size, d_model)
+        self.embed_drop = nn.Dropout(dropout)
         self.layers = nn.ModuleList(
             [
                 KimiLinearBlock(
@@ -197,18 +203,20 @@ class KimiLinearKDA(nn.Module):
                     num_heads=num_heads,
                     mlp_hidden=mlp_hidden,
                     conv_kernel=conv_kernel,
+                    dropout=dropout,
                 )
                 for _ in range(num_layers)
             ]
         )
         self.final_norm = RMSNorm(d_model)
+        self.head_drop = nn.Dropout(dropout)
         self.classifier = nn.Linear(d_model, output_dim)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = self.embed(input_ids)
+        x = self.embed_drop(self.embed(input_ids))
         for layer in self.layers:
             x = layer(x)
-        x = self.final_norm(x)
+        x = self.head_drop(self.final_norm(x))
         logits = self.classifier(x)
         if self.output_dim == 1:
             return logits.squeeze(-1)  # (B, T)
