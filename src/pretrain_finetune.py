@@ -223,7 +223,15 @@ def pretrain_ntp(
 
     n_params = sum(p.numel() for p in model.parameters())
     optimizer = torch.optim.AdamW(train_model.parameters(), lr=lr, weight_decay=weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, total_steps))
+    warmup_steps = min(50, max(1, total_steps // 10))
+
+    def _lr_lambda(cur_step: int) -> float:
+        if cur_step < warmup_steps:
+            return float(cur_step + 1) / float(warmup_steps)
+        progress = float(cur_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return max(0.0, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
     scaler = torch.amp.GradScaler("cuda") if (use_amp and device.type == "cuda") else None
 
     if rank == 0:
@@ -256,7 +264,7 @@ def pretrain_ntp(
 
             with _make_amp_context(device, use_amp):
                 logits = train_model(bx)
-                loss = F.cross_entropy(logits.reshape(-1, vocab_size), by.reshape(-1))
+                loss = F.cross_entropy(logits.float().reshape(-1, vocab_size), by.reshape(-1))
 
             if scaler is not None:
                 scaler.scale(loss).backward()
@@ -485,9 +493,9 @@ def finetune_shakespeare(
             with _make_amp_context(device, use_amp):
                 logits = model(bx)
                 if mode == "next_token":
-                    loss = F.cross_entropy(logits.reshape(-1, vocab_size), bnext.reshape(-1))
+                    loss = F.cross_entropy(logits.float().reshape(-1, vocab_size), bnext.reshape(-1))
                 else:
-                    loss = F.binary_cross_entropy_with_logits(logits, by, pos_weight=pw_tensor)
+                    loss = F.binary_cross_entropy_with_logits(logits.float(), by, pos_weight=pw_tensor)
 
             if scaler is not None:
                 scaler.scale(loss).backward()

@@ -166,10 +166,8 @@ class KimiDeltaAttention(nn.Module):
             )
             strict_mask = torch.tril(causal_mask, diagonal=-1)
 
-            attn_qk = (
-                torch.matmul(q_scaled, k_scaled_neg.transpose(-1, -2))
-                .masked_fill(~causal_mask, 0.0)
-                .to(q.dtype)
+            attn_qk = torch.matmul(q_scaled, k_scaled_neg.transpose(-1, -2)).masked_fill(
+                ~causal_mask, 0.0
             )
             m_raw = torch.matmul(k_scaled_pos, k_scaled_neg.transpose(-1, -2)).masked_fill(
                 ~strict_mask, 0.0
@@ -180,23 +178,23 @@ class KimiDeltaAttention(nn.Module):
             eye = torch.eye(chunk_size, dtype=torch.float32, device=q.device)
             lower_tri = eye + m_mat
 
-            decay_start = torch.exp(g_cum).to(q.dtype)
-            q_tilde = q_c * decay_start
-            k_tilde = k_c * decay_start
+            decay_start = torch.exp(g_cum)
+            q_tilde = q_c.float() * decay_start
+            k_tilde = k_c.float() * decay_start
 
-            rhs_v = (beta_c.unsqueeze(-1) * v_c).float()
-            rhs_k = (beta_c.unsqueeze(-1) * k_tilde).float()
+            rhs_v = beta_c.float().unsqueeze(-1) * v_c.float()
+            rhs_k = beta_c.float().unsqueeze(-1) * k_tilde
             rhs_both = torch.cat([rhs_v, rhs_k], dim=-1)
             sol_both = torch.linalg.solve_triangular(lower_tri, rhs_both, upper=False, unitriangular=True)
-            u_c = sol_both[..., :head_dim].to(q.dtype)
-            w_c = sol_both[..., head_dim:].to(q.dtype)
+            u_c = sol_both[..., :head_dim]
+            w_c = sol_both[..., head_dim:]
 
             g_end = g_cum[:, :, :, -1:, :]
-            decay_end = torch.exp(g_end).squeeze(3).unsqueeze(-1).to(q.dtype)  # (B, H, N, d_k, 1)
-            k_hat = k_c * torch.exp(g_end - g_cum).to(q.dtype)
+            decay_end = torch.exp(g_end).squeeze(3).unsqueeze(-1)  # (B, H, N, d_k, 1)
+            k_hat = k_c.float() * torch.exp(g_end - g_cum)
 
         with self._stage("kda/chunk_loop"):
-            state = q.new_zeros(bsz, num_heads, head_dim, head_dim)
+            state = q.new_zeros(bsz, num_heads, head_dim, head_dim, dtype=torch.float32)
             u_list = u_c.unbind(dim=2)
             w_list = w_c.unbind(dim=2)
             q_tilde_list = q_tilde.unbind(dim=2)
@@ -211,7 +209,11 @@ class KimiDeltaAttention(nn.Module):
                 state = state * decay_end_list[c] + torch.matmul(k_hat_t_list[c], delta_c)
                 out_chunks.append(o_c)
 
-            out = torch.stack(out_chunks, dim=2).reshape(bsz, num_heads, padded_len, head_dim)[:, :, :seq_len, :]
+            out = (
+                torch.stack(out_chunks, dim=2)
+                .reshape(bsz, num_heads, padded_len, head_dim)[:, :, :seq_len, :]
+                .to(q.dtype)
+            )
             return out.permute(0, 2, 1, 3)  # (B, T, H, d_v)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
