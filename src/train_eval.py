@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
+from device_utils import describe_device, get_device, mark_step, optimizer_step
 from kda_model import KimiLinearKDA
 from tokenizer import PunctIsolatedBPETokenizer
 
@@ -192,6 +193,7 @@ def compute_per_punctuation(
 
 @torch.no_grad()
 @torch.no_grad()
+@torch.no_grad()
 def evaluate_loader(
     model: KimiLinearKDA,
     loader: DataLoader,
@@ -214,6 +216,7 @@ def evaluate_loader(
             all_logits.append(logits.reshape(-1))
         all_labels.append(by.reshape(-1))
         all_next_toks.append(bnext.reshape(-1))
+        mark_step(device)
 
     logits_flat = torch.cat(all_logits)
     labels_flat = torch.cat(all_labels)
@@ -411,8 +414,8 @@ def main() -> None:
             TensorDataset(x_val, y_val, next_val), batch_size=args.batch_size, shuffle=False
         )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[Device] Using {device}")
+    device = get_device()
+    print(f"[Device] Using {describe_device(device)}")
 
     pos_rate = float(y_train.mean().item())
     if args.pos_weight == "auto":
@@ -499,7 +502,7 @@ def main() -> None:
                 loss = F.binary_cross_entropy_with_logits(logits, by, pos_weight=pw)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
+            optimizer_step(optimizer, device)
             scheduler.step()
 
             ep_loss += loss.item() * by.numel()
@@ -578,7 +581,7 @@ def main() -> None:
         model.load_state_dict(best_state)
         print(f"  [Checkpoint] Restored best model from epoch {best_epoch} ({args.monitor}={best_score:.4f}, val_thresh={best_val_thresh:.2f})")
 
-    torch.save(model.state_dict(), model_path)
+    torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, model_path)
 
     # Recompute optimal threshold on validation set with restored best model
     if val_loader is not None:

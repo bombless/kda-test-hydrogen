@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from device_utils import describe_device, get_device, mark_step
 from kda_model import KimiLinearKDA
 from tokenizer import PunctIsolatedBPETokenizer
 
@@ -197,13 +198,15 @@ def score_perplexity(
     vocab_size = model.vocab_size
 
     device = next(model.parameters()).device
-    for i in range(0, len(x_tensor), batch_size):
-        bx = x_tensor[i : i + batch_size].to(device)
-        by = y_tensor[i : i + batch_size].to(device)
-        logits = model(bx)
-        loss = F.cross_entropy(logits.reshape(-1, vocab_size), by.reshape(-1), reduction="sum")
-        total_nll += float(loss.item())
-        total_correct += int((logits.argmax(dim=-1) == by).sum().item())
+    with torch.no_grad():
+        for i in range(0, len(x_tensor), batch_size):
+            bx = x_tensor[i : i + batch_size].to(device)
+            by = y_tensor[i : i + batch_size].to(device)
+            logits = model(bx)
+            loss = F.cross_entropy(logits.reshape(-1, vocab_size), by.reshape(-1), reduction="sum")
+            total_nll += float(loss.item())
+            total_correct += int((logits.argmax(dim=-1) == by).sum().item())
+            mark_step(device)
 
     avg_ce = total_nll / total_tokens
     ppl = math.exp(min(avg_ce, 20.0))
@@ -247,8 +250,8 @@ def main() -> None:
     allowed_chars = {tok for tok in tokenizer.token_to_id if len(tok) == 1}
     print(f"[Tokenizer] Loaded vocab={len(tokenizer.token_to_id)}, base_chars={len(allowed_chars)}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[Device] Using {device}")
+    device = get_device()
+    print(f"[Device] Using {describe_device(device)}")
 
     model = KimiLinearKDA(
         vocab_size=len(tokenizer.token_to_id),
@@ -259,7 +262,7 @@ def main() -> None:
         conv_kernel=4,
         output_dim=len(tokenizer.token_to_id),
     ).to(device)
-    model.load_state_dict(torch.load(args.ckpt, map_location=device))
+    model.load_state_dict(torch.load(args.ckpt, map_location="cpu"))
     model.eval()
     print(f"[Model] Loaded NTP checkpoint from {args.ckpt}")
 
