@@ -25,12 +25,30 @@ def _load_xla_modules():
 
 
 def is_xla_device(device: torch.device) -> bool:
-    """Return True when the given device is a PyTorch/XLA (TPU) device."""
+    """Return True when the given device is a PyTorch/XLA device."""
     return device.type == "xla"
 
 
-def _try_get_tpu_device() -> torch.device | None:
-    """Return an XLA TPU device if TPU hardware is available, otherwise None."""
+def _try_get_native_tpu_device() -> torch.device | None:
+    """Return a native TorchTPU device (type='tpu') if available, otherwise None."""
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        pass
+
+    tpu_mod = getattr(torch, "tpu", None)
+    if tpu_mod is None or not hasattr(tpu_mod, "is_available"):
+        return None
+    try:
+        if tpu_mod.is_available():
+            return torch.device("tpu")
+    except Exception:
+        return None
+    return None
+
+
+def _try_get_xla_tpu_device() -> torch.device | None:
+    """Return an XLA TPU device (type='xla') if TPU hardware is available, otherwise None."""
     mods = _load_xla_modules()
     if mods is None:
         return None
@@ -52,10 +70,13 @@ def _try_get_tpu_device() -> torch.device | None:
 
 
 def get_device() -> torch.device:
-    """Select compute device in priority order: TPU (e.g. v5e-1) > CUDA GPU > CPU."""
-    tpu_device = _try_get_tpu_device()
-    if tpu_device is not None:
-        return tpu_device
+    """Select compute device in priority order: TPU (v5e-1) > CUDA GPU > CPU."""
+    native_tpu = _try_get_native_tpu_device()
+    if native_tpu is not None:
+        return native_tpu
+    xla_tpu = _try_get_xla_tpu_device()
+    if xla_tpu is not None:
+        return xla_tpu
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("cpu")
@@ -63,9 +84,24 @@ def get_device() -> torch.device:
 
 def describe_device(device: torch.device) -> str:
     """Return a human-readable description of the active compute device."""
+    if device.type == "tpu":
+        details: list[str] = ["TorchTPU"]
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "get_device_name"):
+            try:
+                name = tpu_mod.get_device_name(device)
+                if name:
+                    details.append(str(name))
+            except Exception:
+                pass
+        accel_env = os.environ.get("TPU_ACCELERATOR_TYPE") or os.environ.get("ACCELERATOR_TYPE")
+        if accel_env:
+            details.append(accel_env)
+        return f"{device} ({', '.join(details)})"
+
     if device.type == "xla":
         mods = _load_xla_modules()
-        details: list[str] = ["TPU"]
+        details = ["TPU/XLA"]
         if mods is not None:
             _, xm, _ = mods
             try:
@@ -116,7 +152,11 @@ def optimizer_step(optimizer: torch.optim.Optimizer, device: torch.device) -> No
 
 def synchronize(device: torch.device) -> None:
     """Wait for all queued device operations to complete (for accurate timing)."""
-    if device.type == "cuda":
+    if device.type == "tpu":
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "synchronize"):
+            tpu_mod.synchronize()
+    elif device.type == "cuda":
         torch.cuda.synchronize()
     elif device.type == "xla":
         mods = _load_xla_modules()
