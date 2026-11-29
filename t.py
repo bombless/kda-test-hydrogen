@@ -26,6 +26,7 @@ def parse_args():
     p.add_argument("--chunk-size", type=int, default=16, help="KDA chunk size (1 = recurrent)")
     p.add_argument("--no-amp", action="store_true", help="Disable CUDA FP16 AMP")
     p.add_argument("--compile", action="store_true", help="Wrap model with torch.compile")
+    p.add_argument("--no-profile", action="store_true", help="Disable end-of-run profiler telemetry")
     p.add_argument("--max-memory-fraction", type=float, default=0.80,
                    help="Skip a CUDA batch if its estimated extra memory exceeds this fraction of currently free VRAM")
     # Notebook kernels (e.g. Colab/Jupyter) add their own argv flags such as -f kernel.json.
@@ -53,6 +54,117 @@ def _train_step(model, optimizer, scaler, bx, by, device, use_amp: bool):
         loss.backward()
         optimizer_step(optimizer, device)
     del logits, loss
+
+
+def _set_kda_profile_stages(model, enabled: bool):
+    for mod in model.modules():
+        if hasattr(mod, "profile_stages"):
+            mod.profile_stages = enabled
+
+
+def _collect_telemetry(model, optimizer, scaler, batch_size: int, device: torch.device, use_amp: bool):
+    """Run 1 step with phase timing and torch.profiler to pinpoint bottlenecks."""
+    print(f"\n=== Telemetry (batch={batch_size}) ===")
+    bx = torch.randint(0, 512, (batch_size, SEQ_LEN), device=device)
+    by = torch.randint(0, 512, (batch_size, SEQ_LEN), device=device)
+
+    amp_ctx = lambda: (
+        torch.amp.autocast("cuda", dtype=torch.float16) if use_amp else nullcontext()
+    )
+
+    # 1. Exact phase breakdown (forward+loss / backward / optimizer)
+    optimizer.zero_grad(set_to_none=True)
+    synchronize(device)
+    t0 = time.perf_counter()
+    with amp_ctx():
+        logits = model(bx)
+        loss = F.cross_entropy(logits.reshape(-1, 512), by.reshape(-1))
+    synchronize(device)
+    t1 = time.perf_counter()
+    if scaler is not None:
+        scaler.scale(loss).backward()
+    else:
+        loss.backward()
+    synchronize(device)
+    t2 = time.perf_counter()
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer_step(optimizer, device)
+    synchronize(device)
+    t3 = time.perf_counter()
+    del logits, loss
+
+    fwd_ms = (t1 - t0) * 1000
+    bwd_ms = (t2 - t1) * 1000
+    opt_ms = (t3 - t2) * 1000
+    tot_ms = fwd_ms + bwd_ms + opt_ms
+    print(
+        f"Phase timing: total={tot_ms:.2f}ms | "
+        f"fwd+loss={fwd_ms:.2f}ms ({fwd_ms/tot_ms:.1%}) | "
+        f"bwd={bwd_ms:.2f}ms ({bwd_ms/tot_ms:.1%}) | "
+        f"optim={opt_ms:.2f}ms ({opt_ms/tot_ms:.1%})"
+    )
+
+    # 2. torch.profiler stage & top-op breakdown
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if device.type == "cuda":
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+
+    _set_kda_profile_stages(model, True)
+    try:
+        with torch.profiler.profile(activities=activities, record_shapes=False) as prof:
+            optimizer.zero_grad(set_to_none=True)
+            with torch.profiler.record_function("step/forward"):
+                with amp_ctx():
+                    logits = model(bx)
+                    loss = F.cross_entropy(logits.reshape(-1, 512), by.reshape(-1))
+            with torch.profiler.record_function("step/backward"):
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+            with torch.profiler.record_function("step/optimizer"):
+                if scaler is not None:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer_step(optimizer, device)
+            synchronize(device)
+            del logits, loss
+    finally:
+        _set_kda_profile_stages(model, False)
+
+    events = prof.key_averages()
+    stage_events = [
+        e for e in events if e.key.startswith("kda/") or e.key.startswith("step/")
+    ]
+    if stage_events:
+        print("\nStage breakdown (forward KDA stages + step phases):")
+        use_cuda = device.type == "cuda"
+        header = f"{'Stage':<22} {'Calls':>6} {'CPU total(ms)':>14}"
+        if use_cuda:
+            header += f" {'CUDA total(ms)':>15}"
+        print(header)
+        for e in sorted(
+            stage_events,
+            key=lambda x: (x.device_time_total if use_cuda else x.cpu_time_total),
+            reverse=True,
+        ):
+            line = f"{e.key:<22} {e.count:>6} {e.cpu_time_total/1000:>14.2f}"
+            if use_cuda:
+                line += f" {e.device_time_total/1000:>15.2f}"
+            print(line)
+
+    sort_key = "cuda_time_total" if device.type == "cuda" else "cpu_time_total"
+    print(f"\nTop 15 ops by {sort_key}:")
+    print(events.table(sort_by=sort_key, row_limit=15))
+
+    del bx, by
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def main():
@@ -182,6 +294,10 @@ def main():
         print(f"{batch_size:>8,} {tok_s:>14,.0f} {tok_s/base_rate:>9.2f}x {epoch_hours:>12.2f} {vram:>12}")
     print("\nNote: larger batches change optimizer updates per epoch if the dataset is fixed.")
     print("This benchmark measures throughput, not whether training quality remains unchanged.")
+
+    if not args.no_profile and device.type in ("cuda", "cpu"):
+        best_batch = max(results, key=lambda r: r[1])[0]
+        _collect_telemetry(model, optimizer, scaler, best_batch, device, use_amp)
 
 
 if __name__ == "__main__":
