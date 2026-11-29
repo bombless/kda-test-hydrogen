@@ -191,6 +191,7 @@ def compute_per_punctuation(
 
 
 @torch.no_grad()
+@torch.no_grad()
 def evaluate_loader(
     model: KimiLinearKDA,
     loader: DataLoader,
@@ -200,8 +201,12 @@ def evaluate_loader(
 ) -> tuple[float, torch.Tensor, torch.Tensor, torch.Tensor, dict]:
     """Run evaluation on a DataLoader and return unweighted BCE loss, probs, labels, next_toks, extra."""
     model.eval()
+    device = next(model.parameters()).device
     all_logits, all_labels, all_next_toks = [], [], []
     for bx, by, bnext in loader:
+        bx = bx.to(device)
+        by = by.to(device)
+        bnext = bnext.to(device)
         logits = model(bx)
         if task == "next_token":
             all_logits.append(logits.reshape(-1, vocab_size))
@@ -232,7 +237,7 @@ def evaluate_loader(
         probs_flat = torch.sigmoid(logits_flat)
         bce_loss = float(F.binary_cross_entropy_with_logits(logits_flat, labels_flat).item())
 
-    return bce_loss, probs_flat, labels_flat, next_toks_flat, extra_eval
+    return bce_loss, probs_flat.cpu(), labels_flat.cpu(), next_toks_flat.cpu(), extra_eval
 
 
 @torch.no_grad()
@@ -264,11 +269,12 @@ def evaluate_sliding_window(
     x_tensor = torch.tensor(windows, dtype=torch.long)
     y_tensor = torch.tensor(labels, dtype=torch.float32)
 
+    device = next(model.parameters()).device
     all_probs, all_labels = [], []
     for i in range(0, len(x_tensor), batch_size):
-        bx = x_tensor[i : i + batch_size]
+        bx = x_tensor[i : i + batch_size].to(device)
         by = y_tensor[i : i + batch_size]
-        probs = torch.sigmoid(model(bx))
+        probs = torch.sigmoid(model(bx)).cpu()
         for j in range(len(bx)):
             off = keep_offsets[i + j]
             all_probs.append(probs[j, off:])
@@ -405,12 +411,15 @@ def main() -> None:
             TensorDataset(x_val, y_val, next_val), batch_size=args.batch_size, shuffle=False
         )
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[Device] Using {device}")
+
     pos_rate = float(y_train.mean().item())
     if args.pos_weight == "auto":
         pos_weight_val = (1.0 - pos_rate) / max(1e-6, pos_rate)
     else:
         pos_weight_val = float(args.pos_weight)
-    pos_weight_tensor = torch.tensor([pos_weight_val], dtype=torch.float32)
+    pos_weight_tensor = torch.tensor([pos_weight_val], dtype=torch.float32, device=device)
 
     print(
         f"[Dataset] Total tokens={len(token_ids):,} | Train seqs={len(x_train):,} | "
@@ -426,7 +435,7 @@ def main() -> None:
     vocab_size = len(tokenizer.token_to_id)
     output_dim = vocab_size if args.task == "next_token" else 1
     punct_id_list = sorted(tokenizer.punct_ids)
-    punct_id_tensor = torch.tensor(punct_id_list, dtype=torch.long)
+    punct_id_tensor = torch.tensor(punct_id_list, dtype=torch.long, device=device)
 
     default_suffix = " Next-Token LM" if args.task == "next_token" else ""
     arch_name = args.name or f"Kimi Linear ({num_layers}-Layer KDA, d={d_model}{default_suffix})"
@@ -439,7 +448,7 @@ def main() -> None:
         conv_kernel=4,
         output_dim=output_dim,
         dropout=args.dropout,
-    )
+    ).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
         f"[Model] {arch_name} | layers={num_layers}, d_model={d_model}, heads={num_heads}, "
@@ -474,6 +483,9 @@ def main() -> None:
         t_ep = time.time()
 
         for bx, by, bnext in train_loader:
+            bx = bx.to(device)
+            by = by.to(device)
+            bnext = bnext.to(device)
             optimizer.zero_grad()
             logits = model(bx)
             if args.task == "next_token":
@@ -538,7 +550,7 @@ def main() -> None:
             if improved:
                 best_score = score
                 best_epoch = epoch
-                best_state = copy.deepcopy(model.state_dict())
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_val_thresh = val_opt_t
                 patience_counter = 0
             else:

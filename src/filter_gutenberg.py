@@ -196,9 +196,10 @@ def score_perplexity(
     total_tokens = y_tensor.numel()
     vocab_size = model.vocab_size
 
+    device = next(model.parameters()).device
     for i in range(0, len(x_tensor), batch_size):
-        bx = x_tensor[i : i + batch_size]
-        by = y_tensor[i : i + batch_size]
+        bx = x_tensor[i : i + batch_size].to(device)
+        by = y_tensor[i : i + batch_size].to(device)
         logits = model(bx)
         loss = F.cross_entropy(logits.reshape(-1, vocab_size), by.reshape(-1), reduction="sum")
         total_nll += float(loss.item())
@@ -246,6 +247,9 @@ def main() -> None:
     allowed_chars = {tok for tok in tokenizer.token_to_id if len(tok) == 1}
     print(f"[Tokenizer] Loaded vocab={len(tokenizer.token_to_id)}, base_chars={len(allowed_chars)}")
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[Device] Using {device}")
+
     model = KimiLinearKDA(
         vocab_size=len(tokenizer.token_to_id),
         num_layers=1,
@@ -254,8 +258,8 @@ def main() -> None:
         mlp_hidden=192,
         conv_kernel=4,
         output_dim=len(tokenizer.token_to_id),
-    )
-    model.load_state_dict(torch.load(args.ckpt, map_location="cpu"))
+    ).to(device)
+    model.load_state_dict(torch.load(args.ckpt, map_location=device))
     model.eval()
     print(f"[Model] Loaded NTP checkpoint from {args.ckpt}")
 
