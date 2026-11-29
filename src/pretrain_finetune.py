@@ -7,13 +7,17 @@ from array import array
 from contextlib import nullcontext
 import json
 import math
+import os
 import time
 import urllib.request
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data.distributed import DistributedSampler
 
 try:
     from device_utils import describe_device, get_device, mark_step, optimizer_step, synchronize
@@ -136,6 +140,18 @@ def load_or_encode_corpus(
     return tensor_ids
 
 
+def _format_eta(seconds: float) -> str:
+    """Format remaining seconds into a compact human-readable duration."""
+    sec = max(0, int(round(seconds)))
+    hours, rem = divmod(sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
 def _make_amp_context(device: torch.device, use_amp: bool):
     if use_amp and device.type == "cuda":
         return torch.amp.autocast("cuda", dtype=torch.float16)
@@ -161,6 +177,9 @@ def pretrain_ntp(
     use_amp: bool = True,
     log_interval: int = 100,
     ckpt_path: Path = DEFAULT_PRETRAIN_CKPT,
+    rank: int = 0,
+    world_size: int = 1,
+    local_rank: int = 0,
 ) -> tuple[KimiLinearKDA, dict]:
     """Next-Token Prediction pretraining on the filtered Gutenberg corpus."""
     n_seqs = (len(token_ids) - 1) // seq_len
@@ -168,11 +187,18 @@ def pretrain_ntp(
     xs = trimmed[:-1].view(n_seqs, seq_len)
     ys = trimmed[1:].view(n_seqs, seq_len)
 
+    dataset = TensorDataset(xs, ys)
+    sampler = (
+        DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=42)
+        if world_size > 1
+        else None
+    )
     pin_mem = device.type == "cuda"
     loader = DataLoader(
-        TensorDataset(xs, ys),
+        dataset,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=(sampler is None),
+        sampler=sampler,
         drop_last=False,
         pin_memory=pin_mem,
     )
@@ -191,23 +217,27 @@ def pretrain_ntp(
         dropout=dropout,
         chunk_size=chunk_size,
     ).to(device)
+    train_model: torch.nn.Module = (
+        DDP(model, device_ids=[local_rank], output_device=local_rank) if world_size > 1 else model
+    )
 
     n_params = sum(p.numel() for p in model.parameters())
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(train_model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, total_steps))
     scaler = torch.amp.GradScaler("cuda") if (use_amp and device.type == "cuda") else None
 
-    print(
-        f"[Pretrain] Model: layers={num_layers}, d_model={d_model}, heads={num_heads}, "
-        f"mlp={mlp_hidden}, chunk={chunk_size}, params={n_params:,}"
-    )
-    print(
-        f"[Pretrain] Sequences={n_seqs:,} ({n_seqs * seq_len:,} tokens) | "
-        f"seq_len={seq_len} | batch_size={batch_size} | steps={total_steps:,} | "
-        f"amp={scaler is not None}"
-    )
+    if rank == 0:
+        print(
+            f"[Pretrain] Model: layers={num_layers}, d_model={d_model}, heads={num_heads}, "
+            f"mlp={mlp_hidden}, chunk={chunk_size}, params={n_params:,}"
+        )
+        print(
+            f"[Pretrain] Sequences={n_seqs:,} ({n_seqs * seq_len:,} tokens) | "
+            f"seq_len={seq_len} | batch_size={batch_size}x{world_size} | steps={total_steps:,} | "
+            f"amp={scaler is not None}"
+        )
 
-    model.train()
+    train_model.train()
     t0 = time.time()
     step = 0
     running_loss = 0.0
@@ -217,24 +247,26 @@ def pretrain_ntp(
     history = []
 
     for ep in range(1, epochs + 1):
+        if sampler is not None:
+            sampler.set_epoch(ep)
         for bx, by in loader:
             bx = bx.to(device, non_blocking=pin_mem).long()
             by = by.to(device, non_blocking=pin_mem).long()
             optimizer.zero_grad(set_to_none=True)
 
             with _make_amp_context(device, use_amp):
-                logits = model(bx)
+                logits = train_model(bx)
                 loss = F.cross_entropy(logits.reshape(-1, vocab_size), by.reshape(-1))
 
             if scaler is not None:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(train_model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(train_model.parameters(), 1.0)
                 optimizer_step(optimizer, device)
 
             scheduler.step()
@@ -246,17 +278,19 @@ def pretrain_ntp(
                 running_correct += int((logits.argmax(dim=-1) == by).sum().item())
             running_toks += ntoks
 
-            if step % log_interval == 0 or step == total_steps:
+            if rank == 0 and (step % log_interval == 0 or step == total_steps):
                 synchronize(device)
                 now = time.time()
                 avg_ce = running_loss / max(1, running_toks)
                 ppl = math.exp(min(avg_ce, 20.0))
                 lm_acc = running_correct / max(1, running_toks)
                 elapsed = now - t0
-                tok_s = running_toks / max(1e-6, now - last_log_t)
+                tok_s = (running_toks * world_size) / max(1e-6, now - last_log_t)
+                eta_sec = (elapsed / max(1, step)) * max(0, total_steps - step)
                 print(
                     f"  [Step {step:>6}/{total_steps}] CE={avg_ce:.4f} | PPL={ppl:.2f} | "
-                    f"LM_Acc={lm_acc:.2%} | {tok_s:,.0f} tok/s | Elapsed={elapsed:.1f}s",
+                    f"LM_Acc={lm_acc:.2%} | {tok_s:,.0f} tok/s (total) | "
+                    f"Elapsed={elapsed:.1f}s | ETA={_format_eta(eta_sec)}",
                     flush=True,
                 )
                 history.append(
@@ -279,15 +313,19 @@ def pretrain_ntp(
         if max_steps > 0 and step >= max_steps:
             break
 
-    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    torch.save(cpu_state, ckpt_path)
+    if world_size > 1:
+        dist.barrier()
+
     total_time = round(time.time() - t0, 2)
-    print(f"[Pretrain] Saved checkpoint to {ckpt_path} in {total_time:.1f}s")
+    if rank == 0:
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        cpu_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        torch.save(cpu_state, ckpt_path)
+        print(f"[Pretrain] Saved checkpoint to {ckpt_path} in {total_time:.1f}s")
     return model, {
         "pretrain_tokens": int(n_seqs * seq_len),
         "steps_completed": step,
-        "batch_size": batch_size,
+        "batch_size": batch_size * world_size,
         "seq_len": seq_len,
         "train_time_sec": total_time,
         "history": history,
@@ -571,14 +609,33 @@ def main() -> None:
     args = parse_args()
     if args.threads > 0:
         torch.set_num_threads(args.threads)
-    torch.manual_seed(42)
 
-    device = get_device()
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    is_ddp = world_size > 1 and torch.cuda.is_available()
+
+    if is_ddp:
+        dist.init_process_group(backend="nccl")
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        world_size = 1
+        rank = 0
+        local_rank = 0
+        device = get_device()
+
+    torch.manual_seed(42 + rank)
     use_amp = not args.no_amp
-    print(f"[Device] Using {describe_device(device)}")
+    if rank == 0:
+        print(f"[Device] Using {describe_device(device)} (world_size={world_size})")
 
     shakespeare_path = Path(args.shakespeare)
-    shakespeare_text = ensure_shakespeare(shakespeare_path)
+    shakespeare_text = ensure_shakespeare(shakespeare_path) if rank == 0 else ""
+    if is_ddp:
+        dist.barrier()
+        if rank != 0:
+            shakespeare_text = shakespeare_path.read_text(encoding="utf-8")
     tokenizer = ensure_tokenizer(Path(args.tokenizer), shakespeare_path, vocab_size=512)
     vocab_size = len(tokenizer.token_to_id)
     punct_id_tensor = torch.tensor(sorted(tokenizer.punct_ids), dtype=torch.long, device=device)
@@ -597,7 +654,8 @@ def main() -> None:
         ).to(device)
         pretrained_ntp.load_state_dict(torch.load(args.pretrain_ckpt, map_location=device))
         pretrain_info = {"skipped": True, "ckpt": args.pretrain_ckpt}
-        print(f"[Pretrain] Loaded existing checkpoint {args.pretrain_ckpt}")
+        if rank == 0:
+            print(f"[Pretrain] Loaded existing checkpoint {args.pretrain_ckpt}")
     else:
         corpus_tokens = load_or_encode_corpus(
             Path(args.corpus) if args.corpus else None,
@@ -623,7 +681,16 @@ def main() -> None:
             use_amp=use_amp,
             log_interval=args.log_interval,
             ckpt_path=Path(args.pretrain_ckpt),
+            rank=rank,
+            world_size=world_size,
+            local_rank=local_rank,
         )
+
+    if rank != 0:
+        if is_ddp:
+            dist.barrier()
+            dist.destroy_process_group()
+        return
 
     # Zero-shot evaluation of pretrained NTP on TinyShakespeare test split
     sh_ids = tokenizer.encode(shakespeare_text)
@@ -730,6 +797,9 @@ def main() -> None:
         )
     print("=" * 88)
     print(f"Saved full report to {out_path}")
+    if is_ddp:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

@@ -16,12 +16,14 @@ from src.kda_model import KimiLinearKDA
 
 SEQ_LEN = 256
 TOKENS_PER_EPOCH = 48_809_232
+TOKENS_1GB_EPOCH = 489_193_472
 
 
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--base-batch", type=int, default=64)
     p.add_argument("--batch-factors", type=int, nargs="+", default=[1, 10, 100])
+    p.add_argument("--seq-len", type=int, default=SEQ_LEN, help="Sequence length (default: 256; notebook uses 128)")
     p.add_argument("--steps", type=int, default=3, help="Timed optimizer steps per batch size")
     p.add_argument("--chunk-size", type=int, default=16, help="KDA chunk size (1 = recurrent)")
     p.add_argument("--no-amp", action="store_true", help="Disable CUDA FP16 AMP")
@@ -62,11 +64,11 @@ def _set_kda_profile_stages(model, enabled: bool):
             mod.profile_stages = enabled
 
 
-def _collect_telemetry(model, optimizer, scaler, batch_size: int, device: torch.device, use_amp: bool):
+def _collect_telemetry(model, optimizer, scaler, batch_size: int, seq_len: int, device: torch.device, use_amp: bool):
     """Run 1 step with phase timing and torch.profiler to pinpoint bottlenecks."""
-    print(f"\n=== Telemetry (batch={batch_size}) ===")
-    bx = torch.randint(0, 512, (batch_size, SEQ_LEN), device=device)
-    by = torch.randint(0, 512, (batch_size, SEQ_LEN), device=device)
+    print(f"\n=== Telemetry (batch={batch_size}, seq_len={seq_len}) ===")
+    bx = torch.randint(0, 512, (batch_size, seq_len), device=device)
+    by = torch.randint(0, 512, (batch_size, seq_len), device=device)
 
     amp_ctx = lambda: (
         torch.amp.autocast("cuda", dtype=torch.float16) if use_amp else nullcontext()
@@ -171,13 +173,14 @@ def main():
     args = parse_args()
     device = get_device()
     use_amp = device.type == "cuda" and not args.no_amp
+    seq_len = args.seq_len
     print(f"Using device: {describe_device(device)}")
     print(
-        f"Sequence length: {SEQ_LEN}; chunk_size: {args.chunk_size}; "
+        f"Sequence length: {seq_len}; chunk_size: {args.chunk_size}; "
         f"amp: {use_amp}; compile: {args.compile}; timed steps per size: {args.steps}"
     )
-    if args.steps < 1 or args.base_batch < 1 or args.chunk_size < 1:
-        raise ValueError("--steps, --base-batch, and --chunk-size must be positive")
+    if args.steps < 1 or args.base_batch < 1 or args.chunk_size < 1 or seq_len < 1:
+        raise ValueError("--steps, --base-batch, --chunk-size, and --seq-len must be positive")
 
     model = KimiLinearKDA(
         vocab_size=512,
@@ -224,8 +227,8 @@ def main():
 
         bx = by = None
         try:
-            bx = torch.randint(0, 512, (batch_size, SEQ_LEN), device=device)
-            by = torch.randint(0, 512, (batch_size, SEQ_LEN), device=device)
+            bx = torch.randint(0, 512, (batch_size, seq_len), device=device)
+            by = torch.randint(0, 512, (batch_size, seq_len), device=device)
 
             # One untimed warmup step initializes kernels and optimizer state.
             _train_step(model, optimizer, scaler, bx, by, device, use_amp)
@@ -247,17 +250,18 @@ def main():
             synchronize(device)
             elapsed = time.perf_counter() - t0
 
-            tokens = args.steps * batch_size * SEQ_LEN
+            tokens = args.steps * batch_size * seq_len
             tok_s = tokens / elapsed
-            epoch_hours = TOKENS_PER_EPOCH / tok_s / 3600
+            epoch_48m_hours = TOKENS_PER_EPOCH / tok_s / 3600
+            epoch_1gb_hours = TOKENS_1GB_EPOCH / tok_s / 3600
             peak_gib = (
                 torch.cuda.max_memory_allocated() / 1024**3
                 if device.type == "cuda" else float("nan")
             )
-            results.append((batch_size, tok_s, epoch_hours, peak_gib))
+            results.append((batch_size, tok_s, epoch_48m_hours, epoch_1gb_hours, peak_gib))
             print(f"Elapsed: {elapsed:.2f}s for {tokens:,} tokens")
             print(f"Throughput: {tok_s:,.0f} tok/s")
-            print(f"Estimated 48.8M-token epoch: {epoch_hours:.2f} h")
+            print(f"Estimated 48.8M-token epoch: {epoch_48m_hours:.2f} h | 1GB (489.2M-token) epoch: {epoch_1gb_hours:.2f} h")
             if device.type == "cuda":
                 print(f"Peak allocated VRAM: {peak_gib:.2f} GiB")
 
@@ -288,16 +292,17 @@ def main():
         print("No batch size completed successfully.")
         return
     base_rate = next((r[1] for r in results if r[0] == args.base_batch), results[0][1])
-    print(f"{'Batch':>8} {'tok/s':>14} {'vs base':>10} {'epoch(h)':>12} {'peak VRAM':>12}")
-    for batch_size, tok_s, epoch_hours, peak_gib in results:
+    print(f"{'Batch':>8} {'tok/s':>14} {'vs base':>10} {'48.8M(h)':>10} {'1GB(h)':>10} {'peak VRAM':>12}")
+    for batch_size, tok_s, epoch_48m_h, epoch_1gb_h, peak_gib in results:
         vram = f"{peak_gib:.2f} GiB" if peak_gib == peak_gib else "n/a"
-        print(f"{batch_size:>8,} {tok_s:>14,.0f} {tok_s/base_rate:>9.2f}x {epoch_hours:>12.2f} {vram:>12}")
+        print(f"{batch_size:>8,} {tok_s:>14,.0f} {tok_s/base_rate:>9.2f}x {epoch_48m_h:>10.2f} {epoch_1gb_h:>10.2f} {vram:>12}")
     print("\nNote: larger batches change optimizer updates per epoch if the dataset is fixed.")
-    print("This benchmark measures throughput, not whether training quality remains unchanged.")
+    print("This benchmark uses synthetic GPU-resident tensors (no DataLoader/grad-clip/sync overhead);")
+    print("real pretrain_finetune.py runs may be ~15-30% slower, especially at smaller batch/seq_len.")
 
     if not args.no_profile and device.type in ("cuda", "cpu"):
         best_batch = max(results, key=lambda r: r[1])[0]
-        _collect_telemetry(model, optimizer, scaler, best_batch, device, use_amp)
+        _collect_telemetry(model, optimizer, scaler, best_batch, seq_len, device, use_amp)
 
 
 if __name__ == "__main__":
