@@ -249,8 +249,10 @@ def pretrain_ntp(
     t0 = time.time()
     step = 0
     running_loss = 0.0
+    running_loss_toks = 0
     running_correct = 0
     running_toks = 0
+    nan_streak = 0
     last_log_t = t0
     history = []
 
@@ -266,22 +268,42 @@ def pretrain_ntp(
                 logits = train_model(bx)
                 loss = F.cross_entropy(logits.float().reshape(-1, vocab_size), by.reshape(-1))
 
+            loss_val = float(loss.item())
             if scaler is not None:
+                scale_before = scaler.get_scale()
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(train_model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
+                did_step = scaler.get_scale() >= scale_before
             else:
+                if not math.isfinite(loss_val):
+                    raise RuntimeError(
+                        f"Pretraining diverged at step {step + 1} (loss={loss_val}). "
+                        "Try lowering --pretrain-lr."
+                    )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(train_model.parameters(), 1.0)
                 optimizer_step(optimizer, device)
+                did_step = True
 
-            scheduler.step()
+            if did_step:
+                scheduler.step()
             step += 1
 
             ntoks = by.numel()
-            running_loss += float(loss.item()) * ntoks
+            if math.isfinite(loss_val):
+                running_loss += loss_val * ntoks
+                running_loss_toks += ntoks
+                nan_streak = 0
+            else:
+                nan_streak += 1
+                if nan_streak >= 10:
+                    raise RuntimeError(
+                        f"Pretraining diverged for {nan_streak} consecutive steps (step {step}, loss={loss_val}). "
+                        "Try lowering --pretrain-lr or passing --no-amp."
+                    )
             with torch.no_grad():
                 running_correct += int((logits.argmax(dim=-1) == by).sum().item())
             running_toks += ntoks
@@ -289,8 +311,8 @@ def pretrain_ntp(
             if rank == 0 and (step % log_interval == 0 or step == total_steps):
                 synchronize(device)
                 now = time.time()
-                avg_ce = running_loss / max(1, running_toks)
-                ppl = math.exp(min(avg_ce, 20.0))
+                avg_ce = running_loss / max(1, running_loss_toks) if running_loss_toks > 0 else float("nan")
+                ppl = math.exp(min(avg_ce, 20.0)) if math.isfinite(avg_ce) else float("nan")
                 lm_acc = running_correct / max(1, running_toks)
                 elapsed = now - t0
                 tok_s = (running_toks * world_size) / max(1e-6, now - last_log_t)
@@ -312,6 +334,7 @@ def pretrain_ntp(
                     }
                 )
                 running_loss = 0.0
+                running_loss_toks = 0
                 running_correct = 0
                 running_toks = 0
                 last_log_t = now
@@ -373,6 +396,12 @@ def eval_punctuation_suite(
     threshold: float,
 ) -> dict:
     """Compute BCE loss, ROC-AUC, binary metrics, and per-punctuation breakdown."""
+    if not torch.isfinite(probs_flat).all():
+        n_bad = int((~torch.isfinite(probs_flat)).sum().item())
+        raise RuntimeError(
+            f"eval_punctuation_suite received {n_bad}/{probs_flat.numel()} non-finite probabilities "
+            "(model weights or activations diverged to NaN/Inf)."
+        )
     test_loss = float(
         F.binary_cross_entropy(probs_flat.clamp(1e-7, 1.0 - 1e-7), labels_flat).item()
     )
@@ -696,7 +725,6 @@ def main() -> None:
 
     if rank != 0:
         if is_ddp:
-            dist.barrier()
             dist.destroy_process_group()
         return
 
@@ -806,7 +834,6 @@ def main() -> None:
     print("=" * 88)
     print(f"Saved full report to {out_path}")
     if is_ddp:
-        dist.barrier()
         dist.destroy_process_group()
 
 

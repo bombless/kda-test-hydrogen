@@ -16,8 +16,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = x.pow(2).mean(dim=-1, keepdim=True)
-        return x * torch.rsqrt(norm + self.eps) * self.weight
+        x_fp32 = x.float()
+        norm = x_fp32.pow(2).mean(dim=-1, keepdim=True)
+        out = x_fp32 * torch.rsqrt(norm + self.eps) * self.weight.float()
+        return out.to(x.dtype)
 
 
 class CausalShortConv1d(nn.Module):
@@ -224,14 +226,14 @@ class KimiDeltaAttention(nn.Module):
             k = self.k_conv(self.k_proj(x)).view(bsz, seq_len, self.num_heads, self.head_dim)
             v = self.v_conv(self.v_proj(x)).view(bsz, seq_len, self.num_heads, self.head_dim)
 
-            # L2-normalize q and k per head for delta-rule stability
-            q = F.normalize(q, p=2.0, dim=-1, eps=1e-6)
-            k = F.normalize(k, p=2.0, dim=-1, eps=1e-6)
+            # L2-normalize q and k per head in float32 for delta-rule & FP16 AMP stability
+            q = F.normalize(q.float(), p=2.0, dim=-1, eps=1e-6)
+            k = F.normalize(k.float(), p=2.0, dim=-1, eps=1e-6)
 
             # Channel-wise log-decay gamma_t = log(alpha_t) and scalar update strength beta_t
-            alpha_logits = self.alpha_proj(x)
-            beta = torch.sigmoid(self.beta_proj(x))
-            g = torch.sigmoid(self.g_proj(x)).view(
+            alpha_logits = self.alpha_proj(x).float()
+            beta = torch.sigmoid(self.beta_proj(x).float())
+            g = torch.sigmoid(self.g_proj(x).float()).view(
                 bsz, seq_len, self.num_heads, self.head_dim
             )
 
@@ -244,11 +246,11 @@ class KimiDeltaAttention(nn.Module):
             alpha = torch.sigmoid(alpha_logits).view(
                 bsz, seq_len, self.num_heads, self.head_dim
             )
-            out = self._forward_recurrent(q, k, v, alpha, beta)
+            out = self._forward_recurrent(q, k, v.float(), alpha, beta)
 
         with self._stage("kda/out_norm_proj"):
             out = self.o_norm(out) * g
-            out = out.reshape(bsz, seq_len, self.d_model)
+            out = out.reshape(bsz, seq_len, self.d_model).to(x.dtype)
             return self.o_proj(out)
 
 
