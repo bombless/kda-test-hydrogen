@@ -241,7 +241,11 @@ class KimiDeltaAttention(nn.Module):
             gamma = F.logsigmoid(alpha_logits).view(
                 bsz, seq_len, self.num_heads, self.head_dim
             )
-            out = self._forward_chunkwise(q, k, v, gamma, beta)
+            # Run the chunked delta-rule in fp32. Under AMP, torch.matmul would be
+            # autocast to fp16, and scale_neg can reach exp(12) ~ 1.6e5, so the
+            # products overflow fp16 (max 65504) and produce inf/NaN.
+            with torch.autocast(device_type="cuda", enabled=False):
+                out = self._forward_chunkwise(q, k, v, gamma, beta)
         else:
             alpha = torch.sigmoid(alpha_logits).view(
                 bsz, seq_len, self.num_heads, self.head_dim
