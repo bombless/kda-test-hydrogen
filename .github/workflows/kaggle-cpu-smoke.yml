@@ -32,7 +32,8 @@ jobs:
       - name: Install Kaggle CLI
         run: |
           python -m pip install --upgrade pip
-          python -m pip install kaggle
+          python -m pip install kaggle six
+          python -c "import six; from kaggle.api.kaggle_api_extended import KaggleApi; print('Kaggle CLI import OK')"
 
       - name: Submit CPU smoke test to Kaggle
         env:
