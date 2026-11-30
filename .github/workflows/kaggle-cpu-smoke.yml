@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   kaggle-cpu-smoke-test:
+    environment: ci
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -38,7 +39,7 @@ jobs:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_TOKEN }}
         run: |
           if [ -z "$KAGGLE_API_TOKEN" ]; then
-            echo "::error::Repository/environment secret KAGGLE_TOKEN is not available to this workflow."
+            echo "::error::Environment secret KAGGLE_TOKEN is not available to this workflow."
             exit 1
           fi
           kaggle kernels push -p .github/kaggle-cpu-smoke
