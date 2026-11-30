@@ -72,6 +72,11 @@ try {
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "src") -Destination $uploadDir -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "test.sh") -Destination $uploadDir -Force
     Copy-Item -LiteralPath (Join-Path $ProjectRoot "torchrun.sh") -Destination $uploadDir -Force
+    # Make torchrun.sh consume the dataset path configured by kaggle.json.
+    $uploadedTorchrun = Join-Path $uploadDir "torchrun.sh"
+    $torchrunText = Get-Content -LiteralPath $uploadedTorchrun -Raw -Encoding UTF8
+    $torchrunText = $torchrunText.Replace('KAGGLE_DIR="/kaggle/input/datasets/ganxiyork/corpus/kda-test-h-corpus/data"', 'KAGGLE_DIR="${KAGGLE_DATA_DIR:-/kaggle/input/datasets/ganxiyork/corpus/kda-test-h-corpus/data}"')
+    Set-Content -LiteralPath $uploadedTorchrun -Value $torchrunText -Encoding UTF8
 
     $notebookPath = Join-Path $uploadDir "kaggle_runner.ipynb"
     $pythonCell = @"
