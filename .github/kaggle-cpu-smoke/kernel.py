@@ -20,6 +20,9 @@ subprocess.run(
 )
 os.chdir(WORKDIR)
 
+# The Kaggle base image may not include this lightweight transitive dependency.
+subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "six"])
+
 import torch
 from src.kda_model import KimiLinearKDA
 
