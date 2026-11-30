@@ -1,0 +1,4 @@
+{
+  "key": "YOUR_KAGGLE_API_TOKEN",
+  "remote_data": "/kaggle/input/datasets/owner/dataset-slug/data"
+}
