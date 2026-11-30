@@ -1,7 +1,14 @@
 import os
 import sys
+from pathlib import Path
 
 import torch
+
+# When Python executes this file by path, sys.path[0] is .github/scripts,
+# not the repository root. Add the project root so "src" is importable in CI.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from src.kda_model import KimiLinearKDA
 
