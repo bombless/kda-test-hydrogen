@@ -1,4 +1,4 @@
-name: Kaggle CPU smoke test
+name: CPU smoke test
 
 on:
   push:
@@ -10,14 +10,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: kaggle-cpu-smoke-test
-  cancel-in-progress: false
+  group: cpu-smoke-test
+  cancel-in-progress: true
 
 jobs:
-  kaggle-cpu-smoke-test:
-    environment: ci
+  cpu-smoke-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - name: Check out kaggle branch
         uses: actions/checkout@v4
@@ -28,53 +27,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
 
-      - name: Install Kaggle CLI
+      - name: Install CPU-only PyTorch
         run: |
           python -m pip install --upgrade pip
-          python -m pip install kaggle six
-          python -c "import six; from kaggle.api.kaggle_api_extended import KaggleApi; print('Kaggle CLI import OK')"
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
-      - name: Submit CPU smoke test to Kaggle
+      - name: Run CPU smoke test
         env:
-          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_TOKEN }}
-        run: |
-          if [ -z "$KAGGLE_API_TOKEN" ]; then
-            echo "::error::Environment secret KAGGLE_TOKEN is not available to this workflow."
-            exit 1
-          fi
-          kaggle kernels push -p .github/kaggle-cpu-smoke
-
-      - name: Wait for Kaggle kernel and verify result
-        env:
-          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          kernel="ganxiyork/kda-cpu-smoke-test"
-          deadline=$((SECONDS + 1800))
-          while (( SECONDS < deadline )); do
-            status="$(kaggle kernels status "$kernel" 2>&1)" || {
-              echo "$status"
-              exit 1
-            }
-            echo "$status"
-            if grep -Eqi 'complete|completed' <<<"$status"; then
-              mkdir -p kaggle-cpu-output
-              kaggle kernels output "$kernel" -p kaggle-cpu-output
-              if grep -Rqs 'KAGGLE_CPU_SMOKE_TEST: PASS' kaggle-cpu-output; then
-                echo "Kaggle CPU smoke test passed."
-                exit 0
-              fi
-              echo "::error::Kernel completed but the PASS marker was not found in its output."
-              find kaggle-cpu-output -maxdepth 2 -type f -print
-              exit 1
-            fi
-            if grep -Eqi 'error|failed|cancel' <<<"$status"; then
-              echo "::error::Kaggle kernel ended unsuccessfully."
-              exit 1
-            fi
-            sleep 30
-          done
-          echo "::error::Timed out waiting for Kaggle CPU smoke test (30 minutes)."
-          exit 1
+          CUDA_VISIBLE_DEVICES: ""
+        run: python .github/scripts/cpu_smoke_test.py
